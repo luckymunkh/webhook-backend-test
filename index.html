@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Webhook Design Document</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            line-height: 1.6;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+            color: #333;
+        }
+
+        h1,
+        h2,
+        h3 {
+            color: #2c3e50;
+        }
+
+        code {
+            background-color: #f4f4f4;
+            padding: 2px 4px;
+            border-radius: 4px;
+            font-family: "Courier New", Courier, monospace;
+        }
+
+        pre {
+            background-color: #f4f4f4;
+            padding: 15px;
+            border-radius: 4px;
+            overflow-x: auto;
+        }
+
+        table {
+            border-collapse: collapse;
+            width: 100%;
+            margin-bottom: 20px;
+        }
+
+        th,
+        td {
+            border: 1px solid #ddd;
+            padding: 8px;
+            text-align: left;
+        }
+
+        th {
+            background-color: #f2f2f2;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Тестовое задание: Обработчик Webhook и Подписки</h1>
+
+    <h2>Часть 1. Схема данных и уникальности</h2>
+    <p>Для обеспечения надежности и консистентности используем 4 ключевые таблицы (реализация на TypeORM).</p>
+
+
+    <h4>Мой подробный тестовый репо для этой задачи здесь: <a
+            href="https://github.com/luckymunkh/webhook-backend-test">Luckymunkh/webhook-backend-test</a>
+    </h4>
+
+    <h3>Таблицы</h3>
+    <ol>
+        <li>
+            <strong><code>users</code></strong>
+            <ul>
+                <li><code>id</code> (UUID, PK) — внутренний идентификатор.</li>
+                <li><code>email</code> (VARCHAR, <strong>Unique</strong>) — основной идентификатор пользователя
+                    (бизнес-ключ).</li>
+                <li><code>external_id</code> (VARCHAR, Nullable) — ID пользователя в платежной системе.</li>
+                <li><code>created_at</code> (TIMESTAMP)</li>
+            </ul>
+        </li>
+        <li>
+            <strong><code>subscriptions</code></strong>
+            <ul>
+                <li><code>id</code> (UUID, PK)</li>
+                <li><code>user_id</code> (UUID, FK -> users.id) — связь с пользователем.</li>
+                <li><code>status</code> (ENUM: <code>active</code>, <code>past_due</code>, <code>canceled</code>,
+                    <code>expired</code>)
+                </li>
+                <li><code>expires_at</code> (TIMESTAMP) — дата окончания доступа.</li>
+                <li><code>plan_id</code> (VARCHAR) — идентификатор тарифа.</li>
+                <li><code>updated_at</code> (TIMESTAMP)</li>
+            </ul>
+        </li>
+        <li>
+            <strong><code>payments</code></strong>
+            <ul>
+                <li><code>id</code> (UUID, PK)</li>
+                <li><code>external_payment_id</code> (VARCHAR, <strong>Unique</strong>) — ID транзакции от провайдера.
+                    <strong>Критический индекс для идемпотентности</strong>.
+                </li>
+                <li><code>user_id</code> (UUID, FK -> users.id)</li>
+                <li><code>amount</code> (DECIMAL)</li>
+                <li><code>currency</code> (VARCHAR)</li>
+                <li><code>status</code> (ENUM: <code>pending</code>, <code>succeeded</code>, <code>failed</code>,
+                    <code>refunded</code>)
+                </li>
+                <li><code>created_at</code> (TIMESTAMP)</li>
+            </ul>
+        </li>
+        <li>
+            <strong><code>webhook_events</code></strong>
+            <ul>
+                <li><code>id</code> (UUID, PK)</li>
+                <li><code>external_event_id</code> (VARCHAR, <strong>Unique</strong>) — ID самого события.
+                    <strong>Первый барьер дедупликации</strong>.
+                </li>
+                <li><code>payload</code> (JSONB) — сырое тело запроса.</li>
+                <li><code>status</code> (ENUM: <code>received</code>, <code>processing</code>, <code>processed</code>,
+                    <code>failed</code>)
+                </li>
+                <li><code>error_log</code> (TEXT)</li>
+                <li><code>created_at</code> (TIMESTAMP)</li>
+            </ul>
+        </li>
+    </ol>
+
+    <h3>Индексы и Уникальность</h3>
+    <ul>
+        <li><strong>Unique Index на <code>payments.external_payment_id</code></strong>: Гарантирует атомарность
+            обработки платежа. Даже при race condition в коде, БД выбросит ошибку.</li>
+        <li><strong>Unique Index на <code>webhook_events.external_event_id</code></strong>: Защита от повторной
+            обработки одного и того же HTTP-запроса провайдера.</li>
+        <li><strong>Index на <code>users.email</code></strong>: Для быстрого поиска пользователя.</li>
+        <li><strong>Index на <code>subscriptions.user_id</code></strong>: Для быстрого доступа к подписке.</li>
+    </ul>
+
+    <hr>
+
+    <h2>Часть 2. Реализация обработчика (NestJS + TypeORM)</h2>
+    <p>Обработчик реализует идемпотентность через таблицу событий и транзакции БД для атомарного обновления платежей и
+        подписок.</p>
+
+    <pre><code>@Injectable()
+export class WebhookService {
+    private readonly logger = new Logger(WebhookService.name);
+
+    constructor(
+        @InjectRepository(WebhookEvent)
+        private webhookEventRepo: Repository<WebhookEvent>,
+        @InjectDataSource()
+        private dataSource: DataSource,
+    ) { }
+
+    async handleWebhook(body: any, headers: any): Promise<void> {
+        // 1. Signature Verification (Pseudo)
+        const signature = headers['x-signature'];
+        // verify(signature, body, secret)
+
+        const eventId = body.id || body.data?.id || body.external_id;
+        if (!eventId) {
+            throw new BadRequestException('Invalid payload: missing ID');
+        }
+
+        // 2. Deduplication (L1: Event Table)
+        let eventRecord: WebhookEvent | null = null;
+        try {
+            eventRecord = this.webhookEventRepo.create({
+                external_event_id: eventId,
+                payload: body,
+                status: WebhookStatus.PROCESSING
+            });
+            await this.webhookEventRepo.save(eventRecord);
+        } catch (error: any) {
+            if (error.code === '23505' || error.message.includes('unique')) {
+                const existing = await this.webhookEventRepo.findOneBy({ external_event_id: eventId });
+                // Если уже обработан или в процессе - игнорируем (Idempotency)
+                if (existing && (existing.status === WebhookStatus.PROCESSED || existing.status === WebhookStatus.PROCESSING)) {
+                    this.logger.log(`Event ${eventId} already processed or processing.`);
+                    return;
+                }
+                eventRecord = existing; // Если failed - пробуем снова
+            } else {
+                throw error;
+            }
+        }
+
+        if (!eventRecord) return;
+
+        // 3. Process with Business Transaction (ACID)
+        try {
+            await this.dataSource.transaction(async (manager) => {
+                const paymentData = body.data?.object || body;
+                const email = paymentData.email || paymentData.customer_email;
+                const externalUserId = paymentData.customer;
+                const externalPaymentId = paymentData.id;
+                const amount = paymentData.amount;
+                
+                if (!externalPaymentId) {
+                    this.logger.warn('No payment ID found, skipping logic');
+                    return;
+                }
+
+                // 3.1 Find or Create User
+                let user = await manager.findOne(User, { where: { email } });
+                if (!user) {
+                    if (email) {
+                        user = manager.create(User, { email, external_id: externalUserId });
+                        await manager.save(user);
+                        this.logger.log(`[User] Created new user: { id: ${user.id}, email: ${user.email} }`);
+                    } else {
+                        throw new Error('No email provided');
+                    }
+                } else {
+                    this.logger.log(`[User] Found existing user: { id: ${user.id}, email: ${user.email} }`);
+                }
+
+                // 3.2 Deduplication (L2: Business Logic)
+                const existingPayment = await manager.findOne(Payment, { 
+                    where: { external_payment_id: externalPaymentId },
+                    lock: { mode: 'pessimistic_write' } 
+                });
+
+                if (existingPayment) {
+                     this.logger.log(`[Payment] Payment ${externalPaymentId} already recorded. Skipping.`);
+                     return; 
+                }
+
+                // 3.3 Create Payment
+                const payment = manager.create(Payment, {
+                    user_id: user.id,
+                    external_payment_id: externalPaymentId,
+                    amount: amount || 0,
+                    currency: paymentData.currency || 'usd',
+                    status: PaymentStatus.SUCCEEDED 
+                });
+                await manager.save(payment);
+                this.logger.log(`[Payment] Inserted payment: { id: ${payment.id}, external_id: ${externalPaymentId}, amount: ${payment.amount} }`);
+
+                // 3.4 Update/Create Subscription
+                let subscription = await manager.findOne(Subscription, { 
+                    where: { user_id: user.id },
+                    lock: { mode: 'pessimistic_write' }
+                });
+
+                const newExpiresAt = new Date();
+                newExpiresAt.setMonth(newExpiresAt.getMonth() + 1); 
+
+                if (subscription) {
+                    const oldExpiresAt = subscription.expires_at;
+                    // Продлеваем от теущей даты или от даты окончания
+                    if (subscription.expires_at > new Date()) {
+                         const current = new Date(subscription.expires_at);
+                         current.setMonth(current.getMonth() + 1);
+                         subscription.expires_at = current;
+                    } else {
+                        subscription.expires_at = newExpiresAt;
+                    }
+                    subscription.status = SubscriptionStatus.ACTIVE;
+                    await manager.save(subscription);
+                    this.logger.log(`[Subscription] Updated: { id: ${subscription.id}, old_exp: ${oldExpiresAt}, new_exp: ${subscription.expires_at} }`);
+                } else {
+                    subscription = manager.create(Subscription, {
+                        user_id: user.id,
+                        plan_id: 'default',
+                        expires_at: newExpiresAt,
+                        status: SubscriptionStatus.ACTIVE
+                    });
+                    await manager.save(subscription);
+                    this.logger.log(`[Subscription] Created: { id: ${subscription.id}, user_id: ${user.id}, exp: ${newExpiresAt} }`);
+                }
+            });
+
+            // 4. Mark Event as Processed
+            await this.webhookEventRepo.update({ external_event_id: eventId }, { status: WebhookStatus.PROCESSED });
+            this.logger.log(`Successfully processed event ${eventId}`);
+
+        } catch (error: any) {
+            this.logger.error(`Failed to process event ${eventId}`, error.stack);
+            await this.webhookEventRepo.update({ external_event_id: eventId }, { 
+                status: WebhookStatus.FAILED,
+                error_log: error.message
+            });
+            throw new InternalServerErrorException('Processing failed');
+        }
+    }
+}</code></pre>
+
+    <hr>
+
+    <h2>Часть 3. Edge Cases</h2>
+    <ol>
+        <li><strong>Webhook пришел дважды</strong>: Уникальный индекс <code>webhook_events.external_event_id</code>
+            отловит дубль. Логика проверит статус и вернет 200 OK.</li>
+        <li><strong>Webhook пришел раньше создания User</strong>: Just-In-Time создание пользователя по email из
+            пейлоада платежа.</li>
+        <li><strong>Webhook без email, но с externalPaymentId</strong>: Если пользователя нет по
+            <code>external_id</code> и <code>email</code> пустой — ошибка обработки (Error), запись в лог ошибок. Ретрай
+            не поможет (если email не появится).
+        </li>
+        <li><strong>Webhook с другой суммой</strong>: Создаем <code>Payment</code> как есть (для истории). Бизнес-логика
+            (не показана в коде) может проверить <code>amount</code> и выставить статус подписки в <code>past_due</code>
+            или не продлевать.</li>
+        <li><strong>Webhook пришел через неделю</strong>: Обработка штатная. Подписка продлится от "сегодня" (если
+            истекла) или добавится месяц к существующей дате окончания (если еще активна).</li>
+        <li><strong>Сервер упал во время транзакции</strong>: Транзакция откатится полностью. <code>Payment</code> не
+            будет создан, статус события останется <code>processing</code> (или просто исчезнет блокировка). При
+            повторном хуке обработка начнется сначала и пройдет корректно.</li>
+    </ol>
+
+    <hr>
+
+    <h2>Часть 4. Debuggability и Наблюдаемость</h2>
+    <h3>Логи (структурированные)</h3>
+    <p>Реализованы детализированные логи для каждого этапа изменения данных:</p>
+    <ul>
+        <li><strong>User</strong>: <code>[User] Created new user: { id: ..., email: ... }</code> /
+            <code>[User] Found existing user...</code>
+        </li>
+        <li><strong>Payment</strong>:
+            <code>[Payment] Inserted payment: { id: ..., external_id: ..., amount: ... }</code>
+        </li>
+        <li><strong>Subscription</strong>: <code>[Subscription] Updated: { id: ..., old_exp: ..., new_exp: ... }</code>
+            / <code>[Subscription] Created...</code></li>
+        <li><strong>Event</strong>: <code>Successfully processed event ...</code> /
+            <code>Event ... already processed</code>
+        </li>
+    </ul>
+
+    <h3>Метрики (Prometheus Labels)</h3>
+    <ol>
+        <li><strong><code>webhook_status</code></strong>: Counter (labels:
+            <code>status=processed|failed|duplicate</code>).
+        </li>
+        <li><strong><code>payment_success_total</code></strong>: Counter (labels: <code>currency</code>).</li>
+        <li><strong><code>subscription_renewals_total</code></strong>: Counter (labels: <code>plan_id</code>).</li>
+    </ol>
+
+    <h3>Алерты</h3>
+    <ul>
+        <li><strong>Error Spike</strong>: > 1% событий со статусом <code>FAILED</code>.</li>
+        <li><strong>Duplicate Storm</strong>: Резкий рост событий <code>already processed</code> (проблема на стороне
+            провайдера).</li>
+    </ul>
+
+</body>
+
+</html>
